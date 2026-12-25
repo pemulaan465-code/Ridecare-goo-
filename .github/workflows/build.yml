@@ -1,0 +1,90 @@
+name: Build RideCare AI
+
+on:
+  push:
+    branches: [ main, master, 'feature/**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Proyek boleh ada di root, di folder RideCare-AI/, atau masih berupa ZIP
+      - name: Cari folder proyek Android
+        run: |
+          find_project() {
+            find . -name 'settings.gradle*' -not -path '*/node_modules/*' -printf '%h\n' | head -n1
+          }
+          DIR=$(find_project)
+          if [ -z "$DIR" ]; then
+            # Hanya ekstrak ZIP versi TERBARU agar file versi lama tidak menimpa
+            ZIP=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n1)
+            if [ -n "$ZIP" ]; then
+              echo "Memakai $ZIP"
+              rm -rf _src
+              unzip -oq "$ZIP" -d _src
+              DIR=$(find_project)
+            fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::error::Proyek Android (settings.gradle.kts) tidak ditemukan"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Unit test
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+
+      - name: Build APK debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+
+      - name: Build APK release (jika keystore tersedia)
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks" gradle assembleRelease --stacktrace
+
+      - name: Tampilkan penyebab error
+        if: failure()
+        run: |
+          touch "$RUNNER_TEMP/gradle.log"
+          echo "===== PENYEBAB ERROR ====="
+          { grep -E "^e: |error:| FAILED$|AssertionError" "$RUNNER_TEMP/gradle.log"
+            grep -A8 "What went wrong" "$RUNNER_TEMP/gradle.log"; } | head -n 40 | tee "$RUNNER_TEMP/err.txt" || true
+          grep -E "^e: " "$RUNNER_TEMP/err.txt" | head -n 10 | sed 's/^/::error::/' || true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RideCare-AI-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
